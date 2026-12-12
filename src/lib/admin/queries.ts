@@ -40,29 +40,48 @@ export async function listRows(
   url: URL,
   config: TableConfig
 ): Promise<ListResult> {
-  const page = clampPage(url.searchParams.get("page"));
+  const requestedPage = clampPage(url.searchParams.get("page"));
   const perPage = clampPerPage(url.searchParams.get("per_page"));
-  const from = (page - 1) * perPage;
-
-  let query = getAdminClient()
-    .from(table)
-    .select(config.select, { count: "exact" });
-
   const term = sanitizeSearch(url.searchParams.get("q"));
-  if (term) {
-    const clauses = buildSearchFilter(config, term);
-    if (clauses) query = query.or(clauses);
-  }
-
-  for (const [column, value] of Object.entries(resolveFilters(url, config))) {
-    query = query.eq(column, value);
-  }
-
+  const clauses = term ? buildSearchFilter(config, term) : null;
+  const filters = resolveFilters(url, config);
   const order = resolveOrder(url, config);
-  const { data, count, error } = await query
-    .order(order.column, { ascending: order.ascending })
-    .range(from, from + perPage - 1);
 
+  const filtered = (head: boolean) => {
+    let query = getAdminClient()
+      .from(table)
+      .select(head ? "*" : config.select, { count: "exact", head });
+    if (clauses) query = query.or(clauses);
+    for (const [column, value] of Object.entries(filters)) {
+      query = query.eq(column, value);
+    }
+    return query;
+  };
+
+  const fetchPage = (page: number) => {
+    const from = (page - 1) * perPage;
+    return filtered(false)
+      .order(order.column, { ascending: order.ascending })
+      .range(from, from + perPage - 1);
+  };
+
+  let page = requestedPage;
+  let result = await fetchPage(page);
+
+  // A page past the end (an old link after rows were deleted, or a hand-edited
+  // URL) makes PostgREST answer 416 / PGRST103 "Requested range not
+  // satisfiable". That is not a failure: serve the last page instead.
+  // supabase-js drops the count on a non-2xx response, so it is read again.
+  if (result.error && isRangeNotSatisfiable(result)) {
+    const counted = await filtered(true);
+    if (counted.error) {
+      throw new Error(`Failed to count ${table}: ${counted.error.message}`);
+    }
+    page = lastPage(counted.count ?? 0, perPage);
+    result = await fetchPage(page);
+  }
+
+  const { data, count, error } = result;
   if (error) throw new Error(`Failed to read ${table}: ${error.message}`);
 
   const total = count ?? 0;
@@ -71,8 +90,19 @@ export async function listRows(
     count: total,
     page,
     perPage,
-    pageCount: Math.max(1, Math.ceil(total / perPage)),
+    pageCount: lastPage(total, perPage),
   };
+}
+
+function lastPage(total: number, perPage: number): number {
+  return Math.max(1, Math.ceil(total / perPage));
+}
+
+function isRangeNotSatisfiable(result: {
+  status: number;
+  error: { code?: string } | null;
+}): boolean {
+  return result.status === 416 || result.error?.code === "PGRST103";
 }
 
 const SEARCH_ROW_CAP = 10_000;
@@ -112,9 +142,8 @@ export async function searchUsers(
   config: TableConfig,
   emailUserIds: string[]
 ): Promise<ListResult> {
-  const page = clampPage(url.searchParams.get("page"));
+  const requestedPage = clampPage(url.searchParams.get("page"));
   const perPage = clampPerPage(url.searchParams.get("per_page"));
-  const from = (page - 1) * perPage;
   const term = sanitizeSearch(url.searchParams.get("q"));
   const clauses = term ? buildSearchFilter(config, term) : null;
   const order = resolveOrder(url, config);
@@ -157,12 +186,16 @@ export async function searchUsers(
     order
   );
   const total = rows.length;
+  const pageCount = lastPage(total, perPage);
+  // Same rule as listRows: a page past the end shows the last one.
+  const page = Math.min(requestedPage, pageCount);
+  const from = (page - 1) * perPage;
   return {
     rows: rows.slice(from, from + perPage),
     count: total,
     page,
     perPage,
-    pageCount: Math.max(1, Math.ceil(total / perPage)),
+    pageCount,
   };
 }
 

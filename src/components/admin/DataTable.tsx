@@ -2,7 +2,6 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import type { ColumnSpec, FilterSpec } from "../../lib/admin/sections";
@@ -33,6 +32,8 @@ interface Props {
   orderOptions?: { value: string; label: string }[];
   filters?: FilterSpec[];
   detailEndpoint?: (row: Record<string, unknown>) => string;
+  /** The request's query string (Astro.url.search), so SSR and hydration agree. */
+  initialSearch?: string;
 }
 
 const PER_PAGE_OPTIONS = [25, 50, 100];
@@ -41,20 +42,32 @@ const SEARCH_DEBOUNCE_MS = 300;
 /** Page pills stay hidden past this, where they stop being a shortcut. */
 const MAX_PAGE_PILLS = 7;
 
-function readInitialState() {
-  if (typeof window === "undefined") {
-    return { q: "", page: 1, perPage: DEFAULT_PER_PAGE, order: "", dir: "desc" as const };
-  }
-  const params = new URLSearchParams(window.location.search);
+/**
+ * Reads the table state from the query string.
+ *
+ * The query string arrives as a prop, read by the Astro page from the request,
+ * instead of from `window.location`. That way the server render and the first
+ * client render start from the same state. Reading `window` here made the
+ * server render page 1 and the browser page N: a hydration mismatch (#418).
+ */
+function readInitialState(search: string, filters: FilterSpec[]) {
+  const params = new URLSearchParams(search);
   const page = Number.parseInt(params.get("page") ?? "1", 10);
   const perPage = Number.parseInt(params.get("per_page") ?? "", 10);
   const dir = params.get("dir") === "asc" ? ("asc" as const) : ("desc" as const);
+  // Deep links such as /admin/reportes?status=pending seed the filter selects.
+  const filterValues: Record<string, string> = {};
+  for (const filter of filters) {
+    const value = params.get(filter.param);
+    if (value) filterValues[filter.param] = value;
+  }
   return {
     q: params.get("q") ?? "",
     page: Number.isFinite(page) && page > 0 ? page : 1,
     perPage: PER_PAGE_OPTIONS.includes(perPage) ? perPage : DEFAULT_PER_PAGE,
     order: params.get("order") ?? "",
     dir,
+    filterValues,
   };
 }
 
@@ -67,8 +80,10 @@ export default function DataTable({
   orderOptions,
   filters = [],
   detailEndpoint,
+  initialSearch = "",
 }: Props) {
-  const initial = useMemo(readInitialState, []);
+  // Read once: later URL changes are made by this component itself.
+  const [initial] = useState(() => readInitialState(initialSearch, filters));
   const [searchInput, setSearchInput] = useState(initial.q);
   const [term, setTerm] = useState(initial.q);
   const [page, setPage] = useState(initial.page);
@@ -86,40 +101,25 @@ export default function DataTable({
     allowedOrders.includes(initial.order) ? initial.order : defaultOrder
   );
 
-  const [filterValues, setFilterValues] = useState<Record<string, string>>({});
+  const [filterValues, setFilterValues] = useState<Record<string, string>>(
+    initial.filterValues
+  );
   const [data, setData] = useState<ListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detailRow, setDetailRow] = useState<Record<string, unknown> | null>(null);
 
-  // Seed the filter selects from the URL so deep links such as
-  // /admin/reportes?status=pending work.
-  //
-  // This runs once only. It cannot simply depend on `filters`, because the
-  // default `filters = []` is a fresh array on every render, and calling
-  // setFilterValues with a new object would re-render and re-trigger the effect
-  // forever on any section that has no filters.
-  const seededFromUrl = useRef(false);
+  // Only a real change of the search term resets the page. Without this guard
+  // the debounce also fired once on mount and threw away ?page=N from the URL.
   useEffect(() => {
-    if (seededFromUrl.current) return;
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const seeded: Record<string, string> = {};
-    for (const filter of filters) {
-      const value = params.get(filter.param);
-      if (value) seeded[filter.param] = value;
-    }
-    seededFromUrl.current = true;
-    setFilterValues(seeded);
-  }, [filters]);
-
-  useEffect(() => {
+    const next = searchInput.trim();
+    if (next === term) return;
     const timeout = setTimeout(() => {
-      setTerm(searchInput.trim());
+      setTerm(next);
       setPage(1);
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timeout);
-  }, [searchInput]);
+  }, [searchInput, term]);
 
   const queryString = useMemo(() => {
     const params = new URLSearchParams();
@@ -135,27 +135,35 @@ export default function DataTable({
     return params.toString();
   }, [term, filters, filterValues, order, defaultOrder, dir, page, perPage]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
     setError(null);
     try {
       const url = queryString ? `${endpoint}?${queryString}` : endpoint;
-      const response = await fetch(url, { credentials: "same-origin" });
+      const response = await fetch(url, { credentials: "same-origin", signal });
       if (response.status === 401 || response.status === 403) {
         window.location.assign("/admin/login");
         return;
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      setData((await response.json()) as ListResponse);
+      const body = (await response.json()) as ListResponse;
+      setData(body);
+      // The server clamps an out-of-range page (say, an old link after rows
+      // were deleted) to the last one. Follow it so the pills and URL agree.
+      if (body.page !== page) setPage(body.page);
     } catch {
+      // A superseded request is not an error: a newer one is already running.
+      if (signal.aborted) return;
       setError("No se pudo cargar la información.");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [endpoint, queryString]);
+  }, [endpoint, queryString, page]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   // Keep the address bar in step so a refresh or a shared link keeps state.

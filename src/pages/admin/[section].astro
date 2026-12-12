@@ -31,6 +31,7 @@ if (!section) {
       orderOptions={section.orderOptions}
       filters={section.filters}
       detailEndpoint={section.detail?.endpoint}
+      initialSearch={Astro.url.search}
     />
   </div>
 </AdminShell>
